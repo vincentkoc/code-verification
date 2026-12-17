@@ -830,6 +830,7 @@ lines = [
     "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
 ]
 shard_metrics = []
+display_cells = {}
 any_failed = False
 
 for sh in plan["shards"]:
@@ -852,15 +853,6 @@ for sh in plan["shards"]:
 
     m_acc = re.search(r"con-ron: accepted (\d+) declarations \(--verified\)", pslog + "\n" + slog)
     decls = int(m_acc.group(1)) if m_acc else None
-    if decls is None and sol_path.is_file():
-        cnt = 0
-        with sol_path.open("rb") as fh:
-            for raw in fh:
-                if raw.startswith((b'{"axiom":', b'{"def":', b'{"thm":', b'{"opaque":', b'{"quot":', b'{"inductive":')):
-                    cnt += 1
-        decls = cnt
-    if decls is not None:
-        (log_dir / f"{sid}.decls").write_text(f"{decls}\n", encoding="utf-8")
 
     # Parse per-kernel start/accept timestamps and inner-`bwrap` `/usr/bin/time -v` Max RSS.
     kernel_start = {}
@@ -970,11 +962,8 @@ for sh in plan["shards"]:
         sys.stderr.write(f"::error::{sid}: verification failed (prescreen_rc={ps_rc_txt}, lake_rc={rc_txt}); see {slog_path}\n")
         verdict_str = f"**FAIL (ps={ps_rc_txt}, lc={rc_txt})**"
 
-    lines.append(
-        f"| `{sid}` | {ndjson_mb if ndjson_mb is not None else '?'} | {n_thms} | {decls if decls is not None else '?'} "
-        f"| {exp_s_txt} | {parse_cmp_s if parse_cmp_s is not None else '?'} | {ext_cell} | {off_cell} "
-        f"| {tree_rss_gib if tree_rss_gib is not None else '?'} | {verdict_str} |"
-    )
+    # Render the table after the overlap scan supplies any missing declaration counts.
+    display_cells[sid] = (exp_s_txt, ext_cell, off_cell, verdict_str)
     shard_metrics.append({
         "id": sid,
         "challenge_module": sh["challenge_module"],
@@ -996,11 +985,14 @@ for sh in plan["shards"]:
     })
 
 # Measure exact exported declaration overlap across shards from the actual NDJSON files.
+decl_kinds = ("axiom", "def", "thm", "opaque", "quot", "inductive")
+decl_prefixes = tuple('{"' + k + '":' for k in decl_kinds)
 decl_overlap = []
 if not any_failed and len(plan["shards"]) >= 2:
     def scan_ndjson_decls(p):
         names = {}
         decls = set()
+        count = 0
         with p.open("r", encoding="utf-8") as fh:
             for line in fh:
                 if line.startswith('{"in":'):
@@ -1013,9 +1005,11 @@ if not any_failed and len(plan["shards"]) >= 2:
                         v = obj["num"]
                         pre = names.get(v["pre"], "")
                         names[idx] = f"{pre}.{v.get('i', v.get('num', ''))}"
-                elif line.startswith(('{"axiom":', '{"def":', '{"thm":', '{"opaque":', '{"quot":', '{"inductive":')):
+                elif line.startswith(decl_prefixes):
+                    # A single inductive record can contribute several names to the overlap.
+                    count += 1
                     obj = json.loads(line)
-                    for k in ("axiom", "def", "thm", "opaque", "quot", "inductive"):
+                    for k in decl_kinds:
                         if k in obj:
                             v = obj[k]
                             if isinstance(v, dict) and isinstance(v.get("name"), int):
@@ -1026,13 +1020,16 @@ if not any_failed and len(plan["shards"]) >= 2:
                             elif k == "quot":
                                 decls.add(("quot", "quot"))
                             break
-        return decls
+        return count, decls
 
     shard_decl_sets = {}
-    for sh in plan["shards"]:
-        sp = export_dir / f"{sh['id']}.solution.ndjson"
+    for metrics in shard_metrics:
+        sid = metrics["id"]
+        sp = export_dir / f"{sid}.solution.ndjson"
         if sp.is_file():
-            shard_decl_sets[sh["id"]] = scan_ndjson_decls(sp)
+            count, shard_decl_sets[sid] = scan_ndjson_decls(sp)
+            if metrics["decls"] is None:
+                metrics["decls"] = count
     sids = [sh["id"] for sh in plan["shards"] if sh["id"] in shard_decl_sets]
     for i in range(len(sids)):
         for j in range(i + 1, len(sids)):
@@ -1049,6 +1046,28 @@ if not any_failed and len(plan["shards"]) >= 2:
                     "pct_a": round(100.0 * inter / max(len(da), 1), 1),
                     "pct_b": round(100.0 * inter / max(len(db), 1), 1),
                 })
+
+for metrics in shard_metrics:
+    sid = metrics["id"]
+    sol_path = export_dir / f"{sid}.solution.ndjson"
+    decls = metrics["decls"]
+    if decls is None and sol_path.is_file():
+        # Single-shard and failed runs skip overlap analysis.
+        prefixes = tuple(p.encode() for p in decl_prefixes)
+        with sol_path.open("rb") as fh:
+            decls = sum(1 for raw in fh if raw.startswith(prefixes))
+        metrics["decls"] = decls
+    if decls is not None:
+        (log_dir / f"{sid}.decls").write_text(f"{decls}\n", encoding="utf-8")
+    exp_s_txt, ext_cell, off_cell, verdict_str = display_cells[sid]
+    ndjson_mb = metrics["ndjson_mib"]
+    parse_cmp_s = metrics["parse_and_compare_s"]
+    tree_rss_gib = metrics["shard_tree_rss_gib"]
+    lines.append(
+        f"| `{sid}` | {ndjson_mb if ndjson_mb is not None else '?'} | {metrics['theorems']} | {decls if decls is not None else '?'} "
+        f"| {exp_s_txt} | {parse_cmp_s if parse_cmp_s is not None else '?'} | {ext_cell} | {off_cell} "
+        f"| {tree_rss_gib if tree_rss_gib is not None else '?'} | {verdict_str} |"
+    )
 
 (log_dir / "timing_summary.json").write_text(
     json.dumps(
