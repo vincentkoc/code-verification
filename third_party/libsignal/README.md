@@ -43,10 +43,9 @@ line counts: the source line of every panic site is compiled into the verified m
 
 ## Build-time dependency and generated machine code
 
-`libsignal-session` depends on libsignal v0.105.4 (`b2a5c30`) through path dependencies on
-`vendor/libsignal`, a gitignored symlink to a libsignal checkout that `rust-obj2lean` resolves or
-fetches at build time (`[upstream]` in the crate's `translation.toml`: `$LIBSIGNAL_SRC`,
-`~/sw/libsignal`, or a shallow clone of tag `v0.105.4`).
+`libsignal-session` depends on libsignal v0.105.4 (`b2a5c30`). The stock CLI builder looks for
+an existing checkout in `$LIBSIGNAL_SRC`, `libsignal-session/vendor/libsignal`, then
+`~/sw/libsignal`. See the [build prerequisites](../../README.md#prerequisites) for setup.
 
 The AArch64 machine code that `lake build` generates from `libsignal-session/translation.toml` into
 the gitignored `.GeneratedLean/GeneratedLean/` (every `Libsignal*` file: `LibsignalSessionObj`,
