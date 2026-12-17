@@ -627,6 +627,18 @@ def buildExportTargets (thms : Array String) (defNames? : Option (Array String))
     (axioms : Array String) : Array String :=
   dedupStrings (quotBuiltins ++ thms ++ axioms ++ primitiveTargets ++ (defNames?.getD #[]))
 
+private def shardModeFromEnv : IO String := do
+  return (← IO.getEnv "COMPARATOR_SHARD_MODE").getD "closure"
+
+/-- Export challenges before building solutions. Only closure clustering needs both
+    choices when theorems span modules and no extra definitions are requested. -/
+private def challengeExportModules (cfg : InputConfig) (mode : String)
+    (mods : Array String) : Array String :=
+  if mods.size == 1 then mods
+  else if mode == "none" then #[cfg.challengeModule]
+  else if mode == "theorem" && (cfg.definitionNames.getD #[]).isEmpty then mods
+  else dedupStrings (mods.push cfg.challengeModule)
+
 def makeShardId (cfg : InputConfig) (groupThms : Array String) (solMod : String)
     (singleGroup : Bool) (usedIds : Std.HashSet String) : String := Id.run do
   let base := match cfg.sliceId with
@@ -753,7 +765,18 @@ def runUnitTests : IO Unit := do
   if clusters != #[#[0, 1, 3], #[2]] then
     throw (IO.userError s!"unit-test FAILED: unexpected containment clusters (disjoint big cones bridged?): {repr clusters}")
 
-  IO.println "ShardConfigs unit-test OK (7/7 checks passed)."
+  -- 8. Pre-export only the modules a shard can select, including shared definitions.
+  let cfg := { (default : InputConfig) with challengeModule := "Root" }
+  let mods := #["Root.A", "Root.B"]
+  let both := mods.push "Root"
+  if challengeExportModules cfg "none" mods != #["Root"] ||
+      challengeExportModules cfg "theorem" mods != mods ||
+      challengeExportModules cfg "closure" mods != both ||
+      challengeExportModules cfg "closure" #["Root.A"] != #["Root.A"] ||
+      challengeExportModules { cfg with definitionNames := some #["D"] } "theorem" mods != both then
+    throw (IO.userError "unit-test FAILED: incorrect challenge export modules")
+
+  IO.println "ShardConfigs unit-test OK (8/8 checks passed)."
 
 structure CliOpts where
   mode : String := "plan" -- "unit-test" | "validate-targets" | "challenge-plan" | "analyze-one" | "plan"
@@ -879,7 +902,7 @@ def runPlanMode (opts : CliOpts) (scriptPath : String) : IO UInt32 := do
   for p in cfgPaths do
     inputs := inputs.push (← loadInputConfig p reqPrefix? reqStd3)
 
-  let shardMode := (← IO.getEnv "COMPARATOR_SHARD_MODE").getD "closure"
+  let shardMode ← shardModeFromEnv
   if shardMode != "closure" && shardMode != "theorem" && shardMode != "none" then
     IO.eprintln s!"error: unsupported COMPARATOR_SHARD_MODE='{shardMode}' (expected closure, theorem, or none)"
     return 1
@@ -1174,6 +1197,7 @@ def runChallengePlanMode (opts : CliOpts) : IO UInt32 := do
   let cache ← IO.mkRef ({} : Std.HashMap Name PublicModInfo)
   let regions ← IO.mkRef (#[] : Array CompactedRegion)
   let mut reg : ChallengeRegistry := {}
+  let shardMode ← shardModeFromEnv
   for p in cfgPaths do
     let cfg ← loadInputConfig p reqPrefix? reqStd3
     let (resolved, _) ← analyzeChallengeOnly cfg cache regions
@@ -1182,19 +1206,16 @@ def runChallengePlanMode (opts : CliOpts) : IO UInt32 := do
       let (reg', _) := reg.register cfg.challengeModule expAll
       reg := reg'
     else
-      -- Register both the full challenge module and every narrowed direct-import child module so
-      -- challenge exports are completed BEFORE solution modules are built!
       let mut modToThms : Std.HashMap String (Array String) := {}
       let mut modOrder : Array String := #[]
       for (t, cm) in resolved do
         if !modToThms.contains cm then modOrder := modOrder.push cm
         modToThms := modToThms.insert cm ((modToThms.getD cm #[]).push t)
-      for cm in modOrder do
-        let targets := buildExportTargets (modToThms.getD cm #[]) cfg.definitionNames cfg.permittedAxioms
+      for cm in challengeExportModules cfg shardMode modOrder do
+        let targets :=
+          if !modToThms.contains cm || (shardMode == "none" && modOrder.size > 1) then expAll
+          else buildExportTargets (modToThms.getD cm #[]) cfg.definitionNames cfg.permittedAxioms
         let (reg', _) := reg.register cm targets
-        reg := reg'
-      if !modToThms.contains cfg.challengeModule then
-        let (reg', _) := reg.register cfg.challengeModule expAll
         reg := reg'
   let specs := reg.toSpecs
   let j := Json.mkObj [
